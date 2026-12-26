@@ -98,18 +98,33 @@ def block_third_party(route):
         route.abort()
 
 
+def describe_page(page, response):
+    """Summarises what the server actually sent, for error messages."""
+    status = response.status if response else "no response"
+    try:
+        title = page.title()
+    except PlaywrightError:
+        title = "unknown"
+    return f"HTTP {status}, title {title!r}"
+
+
 def load_table(page, url):
     """Opens a wait-times page and waits for its table, retrying once on a slow load."""
     for attempt in range(1, LOAD_ATTEMPTS + 1):
+        response = None
         try:
             # The table is the readiness signal; waiting for the network to go quiet
             # stalled on slow third-party trackers
-            page.goto(url, wait_until="domcontentloaded", timeout=LOAD_TIMEOUT_MS)
+            response = page.goto(
+                url, wait_until="domcontentloaded", timeout=LOAD_TIMEOUT_MS
+            )
             page.wait_for_selector(TABLE_ROWS, timeout=LOAD_TIMEOUT_MS)
             return
-        except PlaywrightError:
+        except PlaywrightError as e:
             if attempt == LOAD_ATTEMPTS:
-                raise
+                raise PlaywrightError(
+                    f"{e.message} ({describe_page(page, response)})"
+                ) from e
 
 
 def scrape_source(page, facility_type, url):
