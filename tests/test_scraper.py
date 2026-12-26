@@ -1,11 +1,15 @@
 from pathlib import Path
+from unittest import mock
 
 import pytest
 from playwright.sync_api import sync_playwright
 
 from scrape_wait_times import (
+    SourceBlockedError,
+    block_third_party,
     build_hospital_record,
     is_wait_capped,
+    load_table,
     parse_patient_count,
     parse_rows,
     parse_wait_minutes,
@@ -33,18 +37,24 @@ def test_parse_wait_minutes(raw, minutes):
     assert parse_wait_minutes(raw) == minutes
 
 
-@pytest.mark.parametrize(("raw", "count"), [("58", 58), ("12 patients", 12), ("--", None), (None, None)])
+@pytest.mark.parametrize(
+    ("raw", "count"), [("58", 58), ("12 patients", 12), ("--", None), (None, None)]
+)
 def test_parse_patient_count(raw, count):
     assert parse_patient_count(raw) == count
 
 
-@pytest.mark.parametrize(("minutes", "capped"), [(900, True), (885, False), (0, False), (None, False)])
+@pytest.mark.parametrize(
+    ("minutes", "capped"), [(900, True), (885, False), (0, False), (None, False)]
+)
 def test_is_wait_capped(minutes, capped):
     assert is_wait_capped(minutes) is capped
 
 
 def test_build_hospital_record_keeps_raw_value_and_flags_cap():
-    record = build_hospital_record(["Grace Hospital", "16", "54", "15 hrs"], "emergency")
+    record = build_hospital_record(
+        ["Grace Hospital", "16", "54", "15 hrs"], "emergency"
+    )
 
     assert record == {
         "hospital_name": "Grace Hospital",
@@ -54,6 +64,37 @@ def test_build_hospital_record_keeps_raw_value_and_flags_cap():
         "wait_capped": True,
         "patients_waiting": 16,
     }
+
+
+@pytest.mark.parametrize(
+    ("url", "allowed"),
+    [
+        ("https://wrha.mb.ca/wait-times/emergency/", True),
+        ("https://static.wrha.mb.ca/app.js", True),
+        ("https://googleads.g.doubleclick.net/pagead", False),
+        ("https://notwrha.mb.ca/x.js", False),
+    ],
+)
+def test_block_third_party_only_lets_wrha_through(url, allowed):
+    route = mock.Mock()
+    route.request.url = url
+
+    block_third_party(route)
+
+    assert route.continue_.called is allowed
+    assert route.abort.called is not allowed
+
+
+def test_refused_visit_raises_at_once_without_retrying():
+    page = mock.Mock()
+    page.goto.return_value.status = 403
+    page.title.return_value = "Just a moment..."
+
+    with pytest.raises(SourceBlockedError, match="HTTP 403"):
+        load_table(page, "https://wrha.mb.ca/wait-times/emergency/")
+
+    page.goto.assert_called_once()
+    page.wait_for_selector.assert_not_called()
 
 
 def test_parse_rows_reads_saved_page_and_skips_malformed_rows():
