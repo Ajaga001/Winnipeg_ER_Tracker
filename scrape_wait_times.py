@@ -17,6 +17,9 @@ SOURCE_HOST = "wrha.mb.ca"
 TABLE_ROWS = "table.dcf-table tbody tr"
 LOAD_TIMEOUT_MS = 30_000
 LOAD_ATTEMPTS = 2
+# Cloudflare answers some automated visits with a 403 "Just a moment..." check.
+# We stop on those instead of retrying, so we never keep knocking after a refusal.
+BLOCKED_STATUSES = {403, 429}
 
 # The source never reports more than "15 hrs", so a reading at this value means
 # "15 hours or longer" rather than an exact wait.
@@ -98,32 +101,40 @@ def block_third_party(route):
         route.abort()
 
 
-def describe_page(page, response):
-    """Summarises what the server actually sent, for error messages."""
-    status = response.status if response else "no response"
+class SourceBlockedError(Exception):
+    """The site refused the visit, e.g. with a bot-protection challenge page."""
+
+
+def page_title(page):
+    """The loaded page's title, for error messages."""
     try:
-        title = page.title()
+        return page.title()
     except PlaywrightError:
-        title = "unknown"
-    return f"HTTP {status}, title {title!r}"
+        return "unknown"
+
+
+def open_page(page, url):
+    """Loads a page, raising SourceBlockedError when the site refuses the visit."""
+    response = page.goto(url, wait_until="domcontentloaded", timeout=LOAD_TIMEOUT_MS)
+    if response is not None and response.status in BLOCKED_STATUSES:
+        raise SourceBlockedError(
+            f"Site refused the visit (HTTP {response.status}, "
+            f"title {page_title(page)!r})"
+        )
 
 
 def load_table(page, url):
     """Opens a wait-times page and waits for its table, retrying once on a slow load."""
     for attempt in range(1, LOAD_ATTEMPTS + 1):
-        response = None
         try:
-            # The table is the readiness signal; waiting for the network to go quiet
-            # stalled on slow third-party trackers
-            response = page.goto(
-                url, wait_until="domcontentloaded", timeout=LOAD_TIMEOUT_MS
-            )
+            open_page(page, url)
+            # The table is the readiness signal, so outside trackers can't stall us
             page.wait_for_selector(TABLE_ROWS, timeout=LOAD_TIMEOUT_MS)
             return
         except PlaywrightError as e:
             if attempt == LOAD_ATTEMPTS:
                 raise PlaywrightError(
-                    f"{e.message} ({describe_page(page, response)})"
+                    f"{e.message} (title {page_title(page)!r})"
                 ) from e
 
 
@@ -146,6 +157,10 @@ def scrape_wait_times():
         for facility_type, url in SOURCES:
             try:
                 hospitals.extend(scrape_source(page, facility_type, url))
+            except SourceBlockedError as e:
+                source_errors[url] = str(e)
+                # The next page would refuse the same visitor; wait for the next run
+                break
             except PlaywrightError as e:
                 source_errors[url] = str(e)
 
