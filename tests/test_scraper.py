@@ -1,9 +1,11 @@
 from pathlib import Path
+from unittest import mock
 
 import pytest
 from playwright.sync_api import sync_playwright
 
 from scrape_wait_times import (
+    block_third_party,
     build_hospital_record,
     is_wait_capped,
     parse_patient_count,
@@ -54,6 +56,25 @@ def test_build_hospital_record_keeps_raw_value_and_flags_cap():
         "wait_capped": True,
         "patients_waiting": 16,
     }
+
+
+@pytest.mark.parametrize(
+    ("url", "allowed"),
+    [
+        ("https://wrha.mb.ca/wait-times/emergency/", True),
+        ("https://static.wrha.mb.ca/app.js", True),
+        ("https://googleads.g.doubleclick.net/pagead", False),
+        ("https://notwrha.mb.ca/x.js", False),
+    ],
+)
+def test_block_third_party_only_lets_wrha_through(url, allowed):
+    route = mock.Mock()
+    route.request.url = url
+
+    block_third_party(route)
+
+    assert route.continue_.called is allowed
+    assert route.abort.called is not allowed
 
 
 def test_parse_rows_reads_saved_page_and_skips_malformed_rows():
