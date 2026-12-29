@@ -4,6 +4,7 @@ from unittest import mock
 import pytest
 from playwright.sync_api import sync_playwright
 
+import scrape_wait_times as scraper
 from scrape_wait_times import (
     SourceBlockedError,
     block_third_party,
@@ -95,6 +96,22 @@ def test_refused_visit_raises_at_once_without_retrying():
 
     page.goto.assert_called_once()
     page.wait_for_selector.assert_not_called()
+
+
+def test_refusal_is_reported_and_skips_the_remaining_pages():
+    refusal = SourceBlockedError("Site refused the visit (HTTP 403)")
+    with (
+        mock.patch.object(scraper, "sync_playwright"),
+        mock.patch.object(
+            scraper, "scrape_source", side_effect=refusal
+        ) as scrape_source,
+    ):
+        snapshot = scraper.scrape_wait_times()
+
+    first_url = scraper.SOURCES[0][1]
+    scrape_source.assert_called_once()
+    assert snapshot["blocked_sources"] == [first_url]
+    assert list(snapshot["source_errors"]) == [first_url]
 
 
 def test_parse_rows_reads_saved_page_and_skips_malformed_rows():

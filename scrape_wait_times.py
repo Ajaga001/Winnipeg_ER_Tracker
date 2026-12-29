@@ -147,6 +147,7 @@ def scrape_source(page, facility_type, url):
 def scrape_wait_times():
     hospitals = []
     source_errors = {}
+    blocked_sources = []
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
@@ -159,6 +160,7 @@ def scrape_wait_times():
                 hospitals.extend(scrape_source(page, facility_type, url))
             except SourceBlockedError as e:
                 source_errors[url] = str(e)
+                blocked_sources.append(url)
                 # The next page would refuse the same visitor; wait for the next run
                 break
             except PlaywrightError as e:
@@ -171,6 +173,7 @@ def scrape_wait_times():
         "scraped_at": datetime.now(UTC).isoformat(),
         "hospitals": hospitals,
         "source_errors": source_errors,
+        "blocked_sources": blocked_sources,
     }
 
 

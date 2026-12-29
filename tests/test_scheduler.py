@@ -62,25 +62,63 @@ def test_build_rows_flags_missing_active_sites_only():
 
 @pytest.mark.parametrize(
     ("status", "expected"),
-    [("success", True), ("partial", False), ("failed", False)],
+    [("success", 0), ("partial", 1), ("failed", 1)],
 )
-def test_only_a_full_success_counts_as_success(status, expected):
-    with (
-        mock.patch.object(scheduler, "run_cycle", return_value=scheduler.CycleResult(status)),
-        mock.patch.object(scheduler, "record_run"),
-    ):
-        assert scheduler.run_scrape_and_store() is expected
+def test_only_a_full_success_exits_zero(status, expected):
+    assert scheduler.exit_code(scheduler.CycleResult(status)) == expected
 
 
-def test_failed_scrape_is_recorded_and_stores_no_readings():
+def run_once_with(snapshot):
+    """Runs one cycle on a canned scrape; returns the exit code and the scrape_runs row."""
     client = mock.Mock()
-    snapshot = {"scraped_at": SCRAPED_AT, "hospitals": [], "source_errors": {"url": "timeout"}}
-
     with (
         mock.patch.object(scheduler, "scrape_wait_times", return_value=snapshot),
         mock.patch.object(scheduler, "get_supabase_client", return_value=client),
     ):
-        assert scheduler.run_scrape_and_store() is False
+        code = scheduler.exit_code(scheduler.run_scrape_and_store())
 
     client.table.assert_called_once_with("scrape_runs")
-    assert client.table.return_value.insert.call_args.args[0]["status"] == "failed"
+    return code, client.table.return_value.insert.call_args.args[0]
+
+
+def test_timeout_is_recorded_as_failed_and_exits_one():
+    snapshot = {
+        "scraped_at": SCRAPED_AT,
+        "hospitals": [],
+        "source_errors": {"url": "timeout"},
+    }
+
+    code, run = run_once_with(snapshot)
+
+    assert code == 1
+    assert run["status"] == "failed"
+    assert not run["error"].startswith("Blocked:")
+
+
+def test_bot_check_refusal_is_recorded_as_failed_and_exits_zero():
+    snapshot = {
+        "scraped_at": SCRAPED_AT,
+        "hospitals": [],
+        "source_errors": {"url": "Site refused the visit (HTTP 403)"},
+        "blocked_sources": ["url"],
+    }
+
+    code, run = run_once_with(snapshot)
+
+    assert code == 0
+    assert run["status"] == "failed"
+    assert run["error"].startswith("Blocked:")
+
+
+def test_refusal_mixed_with_a_timeout_still_exits_one():
+    snapshot = {
+        "scraped_at": SCRAPED_AT,
+        "hospitals": [],
+        "source_errors": {"a": "Site refused the visit (HTTP 403)", "b": "timeout"},
+        "blocked_sources": ["a"],
+    }
+
+    code, run = run_once_with(snapshot)
+
+    assert code == 1
+    assert not run["error"].startswith("Blocked:")

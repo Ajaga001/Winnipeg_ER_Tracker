@@ -19,6 +19,8 @@ Each cycle:
     - Logs all activity to stdout + rotating file (logs/scheduler.log)
 
 `python scheduler.py --once` runs a single cycle and exits non-zero on failure.
+A cycle where the source refused every visit (a bot check) is recorded as
+failed but exits 0; the watchdog alerts if no scrape succeeds for 6 hours.
 """
 
 import argparse
@@ -139,6 +141,28 @@ class CycleResult:
     status: str  # 'success' | 'partial' | 'failed' (see scrape_runs.status)
     hospitals_parsed: int = 0
     error: str | None = None
+    blocked: bool = False  # every source refused the visit (bot check)
+
+
+BLOCKED_PREFIX = "Blocked: "
+
+
+def is_blocked(snapshot: dict) -> bool:
+    """True when nothing was scraped and every recorded error was a refused visit."""
+    source_errors = snapshot.get("source_errors", {})
+    blocked_sources = set(snapshot.get("blocked_sources", []))
+    return (
+        not snapshot.get("hospitals")
+        and bool(source_errors)
+        and set(source_errors) <= blocked_sources
+    )
+
+
+def blocked_result(source_errors: dict) -> CycleResult:
+    """A failed run caused only by bot-check refusals; the next scheduled run is the retry."""
+    error = BLOCKED_PREFIX + "; ".join(source_errors.values())
+    log.warning("Source refused the visit; skipping this cycle. %s", error)
+    return CycleResult("failed", error=error, blocked=True)
 
 
 def build_rows(client: Client, scraped_at: str, hospitals: list[dict]) -> list[dict]:
@@ -226,6 +250,9 @@ def run_cycle() -> CycleResult:
     hospitals = snapshot.get("hospitals", [])
     source_errors = snapshot.get("source_errors", {})
 
+    if is_blocked(snapshot):
+        return blocked_result(source_errors)
+
     for url, error in source_errors.items():
         log.error("Scrape failed for %s: %s", url, error)
 
@@ -268,14 +295,23 @@ def record_run(started_at: datetime, result: CycleResult) -> None:
         log.error("Could not record scrape run: %s", e)
 
 
-def run_scrape_and_store() -> bool:
-    """Runs one cycle and records it. Returns True only if every source succeeded."""
+def run_scrape_and_store() -> CycleResult:
+    """Runs one cycle and records it in scrape_runs."""
     log.info("-- Scrape cycle starting --------------------------------")
     started_at = datetime.now(timezone.utc)
     result = run_cycle()
     record_run(started_at, result)
     log.info("-- Cycle finished: %s ------------------------------", result.status)
-    return result.status == "success"
+    return result
+
+
+def exit_code(result: CycleResult) -> int:
+    """0 for a full success or a bot-check refusal, 1 for any other problem.
+
+    A refusal is still recorded as 'failed', so check_heartbeat.py raises the
+    alarm if refusals (or anything else) keep every scrape from succeeding.
+    """
+    return 0 if result.status == "success" or result.blocked else 1
 
 
 # ── Entry point ───────────────────────────────────────────────────────────────
@@ -298,7 +334,7 @@ def main() -> None:
         sys.exit(1)
 
     if args.once:
-        sys.exit(0 if run_scrape_and_store() else 1)
+        sys.exit(exit_code(run_scrape_and_store()))
 
     # Run once immediately on startup
     run_scrape_and_store()
